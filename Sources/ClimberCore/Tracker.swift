@@ -153,10 +153,70 @@ public enum ClimberTracker {
 
     // MARK: - Second look at the frames where the followed person was missed
 
+    /// One zoomed look at part of a frame, possibly tilted (degrees) or mirrored.
+    struct Look {
+        var zoom: Double
+        var tilt = 0.0
+        var mirrored = false
+
+        /// The people in a square of `zoom` body heights around `expected`, in coordinates of the whole frame.
+        func people(in image: CIImage, around expected: CGRect, detector: PoseDetector) throws -> [PersonDetection] {
+            let w = image.extent.width, h = image.extent.height
+            let side = min(h, max(expected.height * h, expected.width * w) * CGFloat(zoom))
+            var centre = CGPoint(x: expected.midX * w, y: expected.midY * h)
+            if tilt == 0 { // keep an upright look inside the frame
+                centre.x = side >= w ? w / 2 : min(max(centre.x, side / 2), w - side / 2)
+                centre.y = min(max(centre.y, side / 2), h - side / 2)
+            }
+            let toLook = CGAffineTransform(translationX: -centre.x, y: -centre.y)
+                .concatenating(CGAffineTransform(scaleX: mirrored ? -1 : 1, y: 1))
+                .concatenating(CGAffineTransform(rotationAngle: tilt * .pi / 180))
+                .concatenating(CGAffineTransform(translationX: side / 2, y: side / 2))
+            let toFrame = toLook.inverted()
+            let square = CGRect(x: 0, y: 0, width: side, height: side)
+            let gray = CIImage(color: CIColor(red: 114 / 255, green: 114 / 255, blue: 114 / 255)).cropped(to: square)
+            let view = image.transformed(by: toLook).cropped(to: square).composited(over: gray)
+            func back(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                let p = CGPoint(x: x * side, y: y * side).applying(toFrame)
+                return CGPoint(x: p.x / w, y: p.y / h)
+            }
+            return try detector.detect(image: view).compactMap { p in
+                let b = p.box
+                // People cut off by the edge of the look give partial boxes: leave them out, unless it is the frame's edge.
+                let e: CGFloat = 0.01
+                for (cut, x, y) in [(b.minX < e, 0, 0.5), (b.maxX > 1 - e, 1, 0.5), (b.minY < e, 0.5, 0), (b.maxY > 1 - e, 0.5, 1)] as [(Bool, CGFloat, CGFloat)] where cut {
+                    let q = back(x, y)
+                    if q.x > e, q.x < 1 - e, q.y > e, q.y < 1 - e { return nil }
+                }
+                var q = p
+                q.secondLook = true
+                q.keypoints = p.keypoints.map { let k = back(CGFloat($0.x), CGFloat($0.y)); return SIMD3(Float(k.x), Float(k.y), $0.z) }
+                if mirrored { // left and right change places
+                    for i in stride(from: 1, to: 16, by: 2) where q.keypoints.count > i + 1 { q.keypoints.swapAt(i, i + 1) }
+                }
+                let corners = [back(b.minX, b.minY), back(b.maxX, b.minY), back(b.minX, b.maxY), back(b.maxX, b.maxY)]
+                func bounds(_ v: [CGPoint]) -> CGRect {
+                    let xs = v.map(\.x), ys = v.map(\.y)
+                    return CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
+                }
+                q.box = bounds(corners)
+                // The upright box around a tilted box is too big; the joints show how far the body really reaches.
+                let joints = q.keypoints.filter { $0.z > 0.4 }.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
+                if tilt != 0, joints.count >= 6 {
+                    let margin = 0.08 * max(b.width, b.height) * side
+                    q.box = bounds(joints).insetBy(dx: -margin / w, dy: -margin / h).intersection(q.box)
+                }
+                return q
+            }
+        }
+    }
+
+
     /// The first pass sees the whole frame shrunk to the model size, so a climber high on the wall is small
     /// and is sometimes missed. For each such keyframe this decodes the frame at full size, crops around the
     /// place the climber should be (between the sightings before and after), and runs the model on the crop.
-    /// What it finds is added to the frame's people; the identity solve then runs again on everything.
+    /// What it finds is added to the frame's people, marked as a second look: it can fill gaps in the followed
+    /// person's track, but it never changes who is who.
     /// Returns the number of frames that gained detections.
     static func redetect(_ frames: inout [IdentityTracker.Frame], samples: [TrackSample], reader: KeyframeReader,
                          info: VideoInfo, detectors: [PoseDetector]) async throws -> Int {
@@ -197,33 +257,21 @@ public enum ClimberTracker {
                                 let image = CIImage(cvPixelBuffer: pixels).oriented(info.orientation)
                                 let upright = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
                                 var found: [PersonDetection] = []
-                                // A wide crop first; if the climber is still not there, a tighter one.
-                                for zoom in [3.5 + 0.02 * min(job.gap, 10) / Double(max(job.expected.height, 0.01)), 2.2] {
-                                    let side = min(1, job.expected.height * CGFloat(zoom))
-                                    let x0 = min(max(job.expected.midX - side / 2, 0), 1 - side)
-                                    let y0 = min(max(job.expected.midY - side / 2, 0), 1 - side)
-                                    let crop = CGRect(x: x0, y: y0, width: side, height: side)
-                                    let people = try detectors[w].detect(image: upright.cropped(to: CGRect(
-                                        x: crop.minX * upright.extent.width, y: crop.minY * upright.extent.height,
-                                        width: crop.width * upright.extent.width, height: crop.height * upright.extent.height)))
-                                    found = people.compactMap { p -> PersonDetection? in
-                                        // People cut off by the edge of the crop give partial boxes: leave them out.
-                                        let e: CGFloat = 0.01
-                                        if (p.box.minX < e && crop.minX > e) || (p.box.maxX > 1 - e && crop.maxX < 1 - e)
-                                            || (p.box.minY < e && crop.minY > e) || (p.box.maxY > 1 - e && crop.maxY < 1 - e) { return nil }
-                                        var q = p
-                                        q.box = CGRect(x: crop.minX + p.box.minX * side, y: crop.minY + p.box.minY * side,
-                                                       width: p.box.width * side, height: p.box.height * side)
-                                        q.keypoints = p.keypoints.map {
-                                            SIMD3(Float(crop.minX) + $0.x * Float(side), Float(crop.minY) + $0.y * Float(side), $0.z)
-                                        }
-                                        // Already known from the first pass.
-                                        if existing[job.index].people.contains(where: { iou($0.box, q.box) > 0.45 }) { return nil }
-                                        return q
-                                    }
-                                    let near = found.contains { q in
+                                // People who lean far into an overhang are often not recognised upright but clearly
+                                // seen when the picture is tilted, so the looks differ in zoom, tilt and mirroring.
+                                // They stop as soon as somebody is found where the climber should be.
+                                let wide = 3.5 + 0.02 * min(job.gap, 10) / Double(max(job.expected.height, 0.01))
+                                for look in [Look(zoom: wide), Look(zoom: 3.5, tilt: -30), Look(zoom: 3.5, tilt: 30), Look(zoom: 2.2),
+                                             Look(zoom: 2.0, tilt: -30), Look(zoom: 2.6, tilt: -60), Look(zoom: 2.0, tilt: 30),
+                                             Look(zoom: 2.6, tilt: 60), Look(zoom: 2.6, mirrored: true)] {
+                                    let people = try look.people(in: upright, around: job.expected, detector: detectors[w])
+                                        // Leave out who is already known from the first pass or an earlier look. A faint
+                                        // first-pass box does not count: the tracker ignores those.
+                                        .filter { q in q.score >= 0.3 && !(existing[job.index].people + found).contains { $0.score >= 0.3 && iou($0.box, q.box) > 0.45 } }
+                                    found += people
+                                    let near = people.contains { q in
                                         let d = hypot((q.box.midX - job.expected.midX) * aspect, q.box.midY - job.expected.midY) / job.expected.height
-                                        let r = q.box.height / job.expected.height
+                                        let r = max(q.box.height, q.box.width * aspect) / max(job.expected.height, job.expected.width * aspect)
                                         return d < 0.6 && r > 0.55 && r < 1.7
                                     }
                                     if near { break }

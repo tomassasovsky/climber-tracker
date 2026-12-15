@@ -45,7 +45,7 @@ The first command downloads the YOLO26 pose model and converts it for Core ML. T
 1. A YOLO pose model finds every person in the analysed frames.
 2. Detections are linked into short tracks using limits on how far and how fast a climber can move.
 3. The short tracks are joined into people, for everyone at once, by position, size and clothing colour. Two people seen in the same frame can never be the same person.
-4. Where the chosen climber is missing, the app looks again at full resolution, zoomed in on where they should be.
+4. Where the chosen climber is missing, the app looks again at full resolution, zoomed in on where they should be, also with the picture tilted, because climbers leaning into an overhang are often missed upright.
 5. The path is smoothed over time, so the camera doesn't lag behind the climber.
 
 ## Speed

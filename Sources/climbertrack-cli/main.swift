@@ -18,6 +18,30 @@ if args.count >= 10, args[1] == "features" || args[1] == "render" {
     do { try await args[1] == "features" ? runFeatures(Array(args.dropFirst(2))) : runRender(Array(args.dropFirst(2))) } catch { print("error: \(error)") }
     exit(0)
 }
+if args.count >= 5, args[1] == "picks" {
+    do { try await runPicks(Array(args.dropFirst(2))) } catch { print("error: \(error)") }
+    exit(0)
+}
+if args.count >= 3, args[1] == "colours" {
+    do { try runColours(Array(args.dropFirst(2))) } catch { print("error: \(error)") }
+    exit(0)
+}
+if args.count >= 7, args[1] == "who" {
+    do { try runWho(Array(args.dropFirst(2))) } catch { print("error: \(error)") }
+    exit(0)
+}
+if args.count >= 4, args[1] == "climbs" {
+    do { try runClimbs(Array(args.dropFirst(2))) } catch { print("error: \(error)") }
+    exit(0)
+}
+if args.count >= 4, args[1] == "probe" {
+    do { try await runProbe(Array(args.dropFirst(2))) } catch { print("error: \(error)") }
+    exit(0)
+}
+if args.count >= 11, args[1] == "inside" {
+    do { try await runInside(Array(args.dropFirst(2))) } catch { print("error: \(error)") }
+    exit(0)
+}
 if args.count >= 2, args[1] == "lenstest" { runLensTest(); exit(0) }
 if args.count >= 3, args[1] == "detectimg" {
     do { try runDetectImages(Array(args.dropFirst(2))) } catch { print("error: \(error.localizedDescription)") }

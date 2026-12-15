@@ -12,6 +12,8 @@ public struct PersonDetection: Sendable, Codable {
     public var keypoints: [SIMD3<Float>]
     /// Normalized colour histogram of the torso (mostly clothing), for telling people apart.
     public var signature: [Float] = []
+    /// Found by the zoomed second look, not by the first pass over the whole frame (nil in older saved work).
+    public var secondLook: Bool?
 
     /// 0 = identical colours, 1 = nothing in common (Hellinger distance).
     public func colourDistance(to other: [Float]) -> Float {

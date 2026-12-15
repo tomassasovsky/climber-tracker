@@ -104,7 +104,7 @@ public enum IdentityTracker {
             let near = input.indices.filter { abs(input[$0].time - pin.time) <= pinReach }
             guard let closest = near.min(by: { abs(input[$0].time - pin.time) < abs(input[$1].time - pin.time) }) else { continue }
             let known = near.contains { f in
-                input[f].people.contains { $0.score >= settings.minScore && pinScore($0.box, input[f].time, pin) > 0.2 }
+                input[f].people.contains { $0.score >= settings.minScore && $0.secondLook != true && pinScore($0.box, input[f].time, pin) > 0.2 }
             }
             if !known {
                 input[closest].people.append(PersonDetection(box: pin.box, score: 1, keypoints: Array(repeating: .zero, count: 17)))
@@ -162,8 +162,53 @@ public enum IdentityTracker {
                 segments.append((s.time(a), s.time(b)))
             }
         }
-        let samples = s.frames.enumerated().map { f, frame in pick[f].map(s.sample) ?? TrackSample(time: frame.time, box: nil) }
-        return (samples, Diagnostics(tracklets: s.tracks.count, people: s.identities.count, seen: pick.count, segments: segments, ground: s.ground))
+        let filled = fillGaps(s, pick: pick, frames: input, aspect: Double(aspect))
+        let samples = s.frames.enumerated().map { f, frame -> TrackSample in
+            if let d = pick[f] { return s.sample(d) }
+            if let p = filled[f] { return TrackSample(time: frame.time, box: p.box, anchor: anchor(p), keypoints: p.keypoints) }
+            return TrackSample(time: frame.time, box: nil)
+        }
+        return (samples, Diagnostics(tracklets: s.tracks.count, people: s.identities.count, seen: pick.count + filled.count, segments: segments, ground: s.ground))
+    }
+
+    /// Where the followed person was missed between two sightings, uses what the zoomed second look found there,
+    /// if its position, size and colours fit the sightings on both sides.
+    static func fillGaps(_ s: Solution, pick: [Int: Det], frames: [Frame], aspect: Double) -> [Int: PersonDetection] {
+        var filled = [Int: PersonDetection]()
+        let known = pick.keys.sorted()
+        for (n, (a, b)) in zip(known, known.dropFirst()).enumerated() where b - a > 1 && frames[b].time - frames[a].time <= 30 {
+            let around = known[max(0, n - 4)...min(known.count - 1, n + 5)].map { s.person(pick[$0]!) }
+            let size = around.map { Double($0.box.height) }.sorted()[around.count / 2]
+            let end = s.person(pick[b]!), others = { (f: Int) in s.frames[f].people }
+            var last = s.person(pick[a]!), lastTime = frames[a].time
+            func fits(_ p: PersonDetection, _ q: PersonDetection, _ dt: Double) -> Double {
+                let u = anchor(p), v = anchor(q), h = max(size, Double(p.box.height), 0.02)
+                return hypot(Double(u.x - v.x) * aspect, Double(u.y - v.y)) / h / (0.7 + 0.5 * min(dt, 4))
+            }
+            for f in (a + 1)..<b {
+                var best: (cost: Double, p: PersonDetection)?
+                for p in frames[f].people where p.secondLook == true && p.score >= 0.3 {
+                    let h = Double(p.box.height) / max(size, 1e-3)
+                    guard h > 0.45, h < 1.8 else { continue }
+                    let before = fits(p, last, frames[f].time - lastTime), after = fits(p, end, frames[b].time - frames[f].time)
+                    let colours = around.map { p.colourDistance(to: $0.signature) }.sorted()
+                    let colour = Double(colours[colours.count / 2])
+                    // Bending over or hanging sideways shows other colours (shorts instead of shirt). Right where the
+                    // climber should be, with nobody else close, the position is the better evidence.
+                    let alone = !others(f).contains {
+                        hypot(Double($0.box.midX - p.box.midX) * aspect, Double($0.box.midY - p.box.midY)) < 1.5 * max(size, Double($0.box.height))
+                    }
+                    let limit = alone && before + after < 0.6 ? 0.75 : 0.5
+                    guard before < 1, after < 1, colour < limit else { continue }
+                    // Mostly the same box as somebody the first pass saw: that is the other person.
+                    guard !others(f).contains(where: { PathSolver.matchScore($0.box, p.box) > 0.55 }) else { continue }
+                    let cost = before + after + 2 * colour
+                    if best == nil || cost < best!.cost { best = (cost, p) }
+                }
+                if let best { filled[f] = best.p; last = best.p; lastTime = frames[f].time }
+            }
+        }
+        return filled
     }
 
     /// The moment to change from one identity to another between two pins.
@@ -190,6 +235,15 @@ public enum IdentityTracker {
         return min(lastA, firstB - 0.001)
     }
 
+    /// Every detection with the track and person it was given to, for checking the solver.
+    public static func assignments(frames: [Frame], aspect: CGFloat, settings: Settings = Settings())
+        -> [(time: Double, track: Int, person: Int, detection: PersonDetection)] {
+        let s = identify(frames: frames, aspect: aspect, settings: settings)
+        return s.identities.enumerated().flatMap { id, chain in
+            chain.flatMap { t in s.tracks[t].map { (s.time($0), t, id, s.person($0)) } }
+        }.sorted { $0.time < $1.time }
+    }
+
     /// Every climb in the analysed frames, by anyone, in time order.
     public static func attempts(frames: [Frame], aspect: CGFloat, settings: Settings = Settings()) -> [Attempt] {
         let s = identify(frames: frames, aspect: aspect, settings: settings)
@@ -208,7 +262,12 @@ public enum IdentityTracker {
                 if let r = runs.last, i == r.1 + 1 || s.time(ds[i]) - s.time(ds[r.1]) < 5 { runs[runs.count - 1].1 = i }
                 else { runs.append((i, i)) }
             }
-            for (a, b) in runs {
+            for (first, last) in runs {
+                // A few detections long after (or before) the rest are not part of the climb.
+                var a = first, b = last
+                while let k = (max(a + 1, b - 4)...max(a + 1, b)).last(where: { $0 <= b && s.time(ds[$0]) - s.time(ds[$0 - 1]) > 15 }) { b = k - 1 }
+                while let k = (a + 1...max(a + 1, min(b, a + 5))).first(where: { $0 <= b && s.time(ds[$0]) - s.time(ds[$0 - 1]) > 15 }) { a = k }
+                guard b > a else { continue }
                 let start = s.time(ds[a]), end = s.time(ds[b])
                 let boxes = ds[a...b].map { s.person($0).box }
                 let h = Double(boxes.map(\.height).sorted()[boxes.count / 2])
@@ -235,10 +294,17 @@ public enum IdentityTracker {
             guard !i.isNull else { return 0 }
             return i.width * i.height / max(min(a.width * a.height, b.width * b.height), 1e-9)
         }
+        // Two complete bodies (shoulders and hips all visible) in different places are two people, however much
+        // their boxes overlap: one climber right below another, for example.
+        func twoBodies(_ a: PersonDetection, _ b: PersonDetection) -> Bool {
+            func whole(_ p: PersonDetection) -> Bool { [5, 6, 11, 12].allSatisfy { p.keypoints.count > $0 && p.keypoints[$0].z > 0.5 } }
+            guard whole(a), whole(b), let ta = a.torso, let tb = b.torso else { return false }
+            return hypot((ta.x - tb.x) * aspect, ta.y - tb.y) > 0.35 * min(a.box.height, b.box.height)
+        }
         var frames = rawFrames.map { frame -> Frame in
             var keep: [PersonDetection] = []
-            for p in frame.people.filter({ $0.score >= settings.minScore }).sorted(by: { $0.score > $1.score })
-            where keep.allSatisfy({ containedShare(p.box, $0.box) < 0.7 }) {
+            for p in frame.people.filter({ $0.score >= settings.minScore && $0.secondLook != true }).sorted(by: { $0.score > $1.score })
+            where keep.allSatisfy({ containedShare(p.box, $0.box) < 0.7 || twoBodies(p, $0) }) {
                 keep.append(p)
             }
             return Frame(time: frame.time, people: keep)
@@ -247,8 +313,10 @@ public enum IdentityTracker {
         func person(_ d: Det) -> PersonDetection { frames[d.f].people[d.i] }
         func time(_ d: Det) -> Double { frames[d.f].time }
 
-        struct Pose { var x: Double; var y: Double; var h: Double }
-        func pose(_ p: PersonDetection) -> Pose { let a = anchor(p); return Pose(x: Double(a.x), y: Double(a.y), h: Double(p.box.height)) }
+        /// Body size in the picture: the longer side of the box, so someone hanging sideways keeps their size.
+        func span(_ p: PersonDetection) -> Double { max(Double(p.box.height), Double(p.box.width) * asp) }
+        struct Pose { var x: Double; var y: Double; var h: Double; var usual = 0.0 }
+        func pose(_ p: PersonDetection) -> Pose { let a = anchor(p); return Pose(x: Double(a.x), y: Double(a.y), h: span(p)) }
         /// Normalised distance between two poses dt seconds apart; 1 is the edge of plausible.
         /// `fall` widens only the downward limit (a fall drops a climber several body heights in a second).
         func motion(_ a: Pose, _ b: Pose, _ dt: Double, fall: Double = 1) -> Double {
@@ -259,35 +327,66 @@ public enum IdentityTracker {
             return hypot(dx / lx, dy / ly)
         }
         func sizeOK(_ a: Pose, _ b: Pose, _ dt: Double) -> Bool {
-            let r = b.h / max(a.h, 1e-3), lim = 1.45 + 0.05 * min(dt, 10)
-            return r > 1 / lim && r < lim
+            // Largest and median box: one box around two people must not make the size look wrong.
+            let lim = 1.45 + 0.05 * min(dt, 10)
+            return [b.h / max(a.h, 1e-3), b.usual / max(a.usual, 1e-3)].contains { $0 > 1 / lim && $0 < lim }
         }
 
         // 1. Tracklets. A strict pass, then a relaxed one for what is left: there a track may drop much
         //    further (a fall) and its box may shrink a lot (a partial detection), but never grow or move
         //    further sideways, so a track cannot run from a climber down onto a bigger person on the ground.
+        //    Everyone in a frame is matched together, so a track cannot take the detection that another track
+        //    needs just because that pair happened to be the cheapest one.
         var tracks: [[Det]] = []
+        var looks: [[Float]] = []   // running average of each track's clothing colours
         var active: [Int] = []
+        var contested = Set<Int>()   // detections that two people's tracks both fit, right after both were seen
+        func blend(_ a: [Float], _ b: [Float]) -> [Float] {
+            guard a.count == b.count else { return b.isEmpty ? a : b }
+            return zip(a, b).map { 0.85 * $0 + 0.15 * $1 }
+        }
         for (f, frame) in frames.enumerated() {
             var usedT = Set<Int>(), usedD = Set<Int>()
-            for (fall, shrink) in [(1.0, 1.0), (2.5, 1.6)] {
-                var cands: [(cost: Double, t: Int, j: Int)] = []
-                for t in active where !usedT.contains(t) {
+            let people = frame.people.count, size = active.count + people
+            if people > 0, !active.isEmpty {
+                let unmatched = 1.0
+                var cost = [[Double]](repeating: [Double](repeating: 1e6, count: size), count: size)
+                for (row, t) in active.enumerated() {
+                    cost[row][people + row] = unmatched
                     let last = person(tracks[t].last!), dt = frame.time - time(tracks[t].last!)
                     var pl = pose(last)
                     // Size: the largest recent box. Partial boxes (arms up, legs hidden) are only ever smaller.
-                    pl.h = tracks[t].suffix(5).map { Double(person($0).box.height) }.max()!
-                    for (j, p) in frame.people.enumerated() where !usedD.contains(j) {
-                        let pp = pose(p), m = motion(pl, pp, dt, fall: fall)
-                        let r = pp.h / max(pl.h, 1e-3), lim = 1.45 + 0.05 * dt
-                        if m < 1, r > 1 / (lim * shrink), r < lim {
-                            cands.append((m + 0.5 * Double(last.colourDistance(to: p.signature)), t, j))
+                    pl.h = tracks[t].suffix(5).map { span(person($0)) }.max()!
+                    for (j, p) in frame.people.enumerated() {
+                        let pp = pose(p), r = pp.h / max(pl.h, 1e-3), lim = 1.45 + 0.05 * dt
+                        for (fall, shrink, extra) in [(1.0, 1.0, 0.0), (2.5, 1.6, 0.3)] {
+                            let m = motion(pl, pp, dt, fall: fall)
+                            guard m < 1, r > 1 / (lim * shrink), r < lim else { continue }
+                            let colour = Double(last.colourDistance(to: p.signature) + p.colourDistance(to: looks[t])) / 2
+                            // A missed climber must not "fall" onto somebody standing below in other clothes.
+                            let moved = hypot((pp.x - pl.x) * asp, pp.y - pl.y) / max(pl.h, pp.h, 0.02)
+                            if moved > 0.8, colour > 0.5 { continue }
+                            // A rope stops a fall after a few body heights. Further down is somebody else, or the
+                            // climber after a long descent, which the join step decides with more evidence.
+                            if (pl.y - pp.y) / max(pl.h, pp.h, 0.02) > 3.5 { continue }
+                            cost[row][j] = min(cost[row][j], m + colour + extra)
                         }
                     }
                 }
-                cands.sort { $0.cost < $1.cost }
-                for c in cands where !usedT.contains(c.t) && !usedD.contains(c.j) {
-                    usedT.insert(c.t); usedD.insert(c.j); tracks[c.t].append(Det(f: f, i: c.j))
+                for j in 0..<people {
+                    cost[active.count + j][j] = unmatched
+                    for row in active.indices { cost[active.count + j][people + row] = 0 }
+                }
+                let match = hungarian(cost)
+                for (row, t) in active.enumerated() where match[row] < people && cost[row][match[row]] < 1e5 {
+                    let j = match[row]
+                    if tracks[t].count >= 5, active.enumerated().contains(where: { other, u in
+                        // u fits this box too and got nothing, although it was seen next to t a moment ago.
+                        u != t && match[other] >= people && cost[other][j] < unmatched && tracks[u].count >= 3
+                            && f - tracks[u].last!.f <= 2 && f - tracks[t].last!.f <= 2
+                    }) { contested.insert(f * 1000 + j) }
+                    usedT.insert(t); usedD.insert(j); tracks[t].append(Det(f: f, i: j))
+                    looks[t] = blend(looks[t], frame.people[j].signature)
                 }
             }
             // The detector sometimes returns one person as two partial boxes (upper and lower body).
@@ -300,7 +399,8 @@ public enum IdentityTracker {
                     let ref = tracks[t].dropLast().suffix(5).map { person($0).box.height }.max()!
                     let overlapX = min(b.maxX, q.maxX) - max(b.minX, q.minX)
                     let union = b.union(q)
-                    if overlapX >= 0.5 * min(b.width, q.width), union.height <= 1.25 * ref, b.height < 0.8 * ref {
+                    if overlapX >= 0.5 * min(b.width, q.width), union.height <= 1.25 * ref, b.height < 0.8 * ref,
+                       !twoBodies(frame.people[j], frames[f].people[qi]) {
                         frames[f].people[qi].box = union
                         usedD.insert(j)
                         break
@@ -308,10 +408,56 @@ public enum IdentityTracker {
                 }
             }
             for j in frame.people.indices where !usedD.contains(j) {
-                tracks.append([Det(f: f, i: j)]); active.append(tracks.count - 1)
+                tracks.append([Det(f: f, i: j)]); looks.append(frame.people[j].signature); active.append(tracks.count - 1)
             }
             active.removeAll { frame.time - time(tracks[$0].last!) > settings.coast }
         }
+        // Where two people pass close to each other a track can change from one to the other. If a track's colours
+        // before and after such a moment differ, it is cut there, and the join step decides who is who.
+        func colourStep(_ t: [Det], _ k: Int) -> (between: Float, within: Float) {
+            let a = t[max(0, k - 8)..<k], b = t[k..<min(t.count, k + 8)]
+            func med(_ v: [Float]) -> Float { v.isEmpty ? 0 : v.sorted()[v.count / 2] }
+            func spread(_ x: ArraySlice<Det>) -> Float {
+                med(x.flatMap { p in x.filter { $0.f > p.f }.map { person(p).colourDistance(to: person($0).signature) } })
+            }
+            return (med(a.flatMap { p in b.map { person(p).colourDistance(to: person($0).signature) } }), max(spread(a), spread(b)))
+        }
+        func company(_ d: Det) -> Bool {
+            let p = pose(person(d))
+            return frames[d.f].people.indices.contains { j in
+                guard j != d.i else { return false }
+                let q = pose(frames[d.f].people[j]), h = max(p.h, q.h)
+                return hypot((p.x - q.x) * asp, p.y - q.y) < 1.6 * h
+            }
+        }
+        func key(_ d: Det) -> Int { d.f * 1000 + d.i }
+        var cutAfter = [Int: Int]()   // last detection before a cut → first one after it
+        for t in tracks.indices {
+            var rest = tracks[t], pieces: [[Det]] = []
+            // Two people became one box: whose it is shows only later, so the join step decides that too.
+            while let k = rest.indices.last(where: { $0 >= 5 && rest.count - $0 >= 3 && contested.contains(key(rest[$0])) }) {
+                cutAfter[key(rest[k - 1])] = key(rest[k])
+                pieces.append(Array(rest[k...])); rest = Array(rest[..<k])
+            }
+            while true {
+                var best: (gain: Float, k: Int)?
+                if rest.count >= 10 {
+                    for k in 5...(rest.count - 5) where rest[max(0, k - 4)..<min(rest.count, k + 4)].contains(where: company) {
+                        let c = colourStep(rest, k)
+                        if c.between > 0.36, c.between > c.within + 0.1, best == nil || c.between - c.within > best!.gain {
+                            best = (c.between - c.within, k)
+                        }
+                    }
+                }
+                guard let best else { break }
+                // Cut the later part first; the loop then looks at the earlier part again.
+                cutAfter[key(rest[best.k - 1])] = key(rest[best.k])
+                pieces.append(Array(rest[best.k...])); rest = Array(rest[..<best.k])
+            }
+            tracks[t] = rest
+            tracks.append(contentsOf: pieces)
+        }
+
         // Two tracks that take turns on one person (overlapping in time, never in the same frame, every step
         // between them plausible) are one person: merge them, or the join step would see two people at once.
         func interleaved(_ a: [Det], _ b: [Det]) -> Bool {
@@ -347,19 +493,24 @@ public enum IdentityTracker {
         func endpoint(_ ds: ArraySlice<Det>) -> Pose {
             let ps = ds.map { pose(person($0)) }
             func med(_ v: [Double]) -> Double { v.sorted()[v.count / 2] }
-            return Pose(x: med(ps.map(\.x)), y: med(ps.map(\.y)), h: ps.map(\.h).max()!)
+            return Pose(x: med(ps.map(\.x)), y: med(ps.map(\.y)), h: ps.map(\.h).max()!, usual: med(ps.map(\.h)))
         }
         let ends = tracks.map { endpoint($0.suffix(5)) }, starts = tracks.map { endpoint($0.prefix(5)) }
         func joinCost(_ a: Int, _ b: Int) -> Double? {
             let dt = time(tracks[b][0]) - time(tracks[a].last!)
             guard dt > 0, dt <= settings.maxGap else { return nil }
             let m = motion(ends[a], starts[b], dt)
-            guard m < 1, sizeOK(ends[a], starts[b], dt) else { return nil }
+            let cut = cutAfter[key(tracks[a].last!)] == key(tracks[b][0])
+            guard cut || (m < 1 && sizeOK(ends[a], starts[b], dt)) else { return nil }
             var ds: [Float] = []
             for x in tracks[a].suffix(6) { for y in tracks[b].prefix(6) { ds.append(person(x).colourDistance(to: person(y).signature)) } }
             ds.sort()
             let colour = ds[ds.count / 2]
-            guard colour <= settings.maxColour else { return nil }
+            // The two sides of a cut go back together when nobody else fits better: light changes colours too.
+            if cut { return min(m + 4 * Double(colour), 2 * settings.endCost - 0.2) }
+            // A near-perfect match in position right after the gap allows a little more change of colour.
+            let near: Float = dt < 8 && m < 0.5 ? 0.08 : 0
+            guard colour <= settings.maxColour + near else { return nil }
             return m + 4 * Double(colour) + 0.02 * dt
         }
         let big = 1e9
@@ -457,7 +608,8 @@ public struct GroundModel: Sendable {
     /// Robust line fit of height against feet position over the lowest people in the clip.
     static func fit(_ people: [PersonDetection]) -> GroundModel {
         var model = GroundModel()
-        let pts = people.filter { $0.score > 0.6 && $0.box.height > 0.03 }
+        // Feet below the picture's bottom edge are not visible, so those people say nothing about the ground.
+        let pts = people.filter { $0.score > 0.6 && $0.box.height > 0.03 && $0.box.minY > 0.012 }
             .map { (y: Double($0.box.minY), h: Double($0.box.height)) }
         guard pts.count >= 20 else { return model }
         let sortedFeet = pts.map(\.y).sorted()
