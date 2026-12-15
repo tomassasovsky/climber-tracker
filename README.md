@@ -65,6 +65,8 @@ Measured on an M4 Pro with a 2880×3840, 59.94 fps HEVC clip:
 - `Sources/ClimberTracker`: the SwiftUI app
 - `Sources/climbertrack-cli`: command-line tools for testing and timing
 
-## Model licence
+## Licence
 
-The YOLO26 pose model by Ultralytics is AGPL-3.0. That matters if you distribute the app with the model inside; see <https://ultralytics.com/license>.
+The code is under the [MIT licence](LICENSE).
+
+The YOLO26 pose model by Ultralytics is not part of this repository and is AGPL-3.0. If you distribute the app with the model inside, those terms apply; see <https://ultralytics.com/license>.
