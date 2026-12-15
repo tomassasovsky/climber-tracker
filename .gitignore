@@ -1,0 +1,8 @@
+.DS_Store
+.build/
+build/
+# The pose model is not stored here: run Scripts/get-model.sh
+Models/
+*.pt
+*.mov
+*.mp4
