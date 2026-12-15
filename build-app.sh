@@ -14,6 +14,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 cp .build/release/ClimberTracker "$APP/Contents/MacOS/"
 mkdir -p "$APP/Contents/Resources"
+cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 # YOLO pose model, compiled for Core ML. Set CT_BUNDLE_MODEL=m for the larger, slower model.
 xcrun coremlcompiler compile "$MODEL" "$APP/Contents/Resources/" >/dev/null
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -24,6 +25,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>Climber Tracker</string>
   <key>CFBundleIdentifier</key><string>local.climbertracker</string>
   <key>CFBundleExecutable</key><string>ClimberTracker</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1</string>
   <key>CFBundleVersion</key><string>1</string>

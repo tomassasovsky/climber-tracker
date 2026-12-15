@@ -25,7 +25,8 @@ A native macOS app that turns a vertical 4K climbing video into a smooth horizon
 ```bash
 Scripts/get-model.sh
 ./build-app.sh
-open build/ClimberTracker.app
+cp -R build/ClimberTracker.app "/Applications/Climber Tracker.app"
+open "/Applications/Climber Tracker.app"
 ```
 
 The first command downloads the YOLO26 pose model and converts it for Core ML. The model isn't stored in this repository.
