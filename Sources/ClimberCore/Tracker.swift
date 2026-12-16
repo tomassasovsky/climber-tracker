@@ -12,6 +12,8 @@ public enum ClimberTracker {
         public var diagnostics: IdentityTracker.Diagnostics?
         /// Frames where a second, zoomed-in look found people the first pass missed.
         public var recovered = 0
+        /// Why the second look could not be taken, if it failed. The track is complete apart from that.
+        public var secondLookProblem: String?
         /// Everything the detector found, for corrections and attempts without analysing the video again.
         public var frames: [IdentityTracker.Frame] = []
     }
@@ -70,6 +72,7 @@ public enum ClimberTracker {
         if reader.status == .failed {
             throw CoreError.readerFailed(reader.error?.localizedDescription ?? "unknown error")
         }
+        guard cancelled || !frames.isEmpty else { throw CoreError.readerFailed("there are no frames to analyse in this part") }
         return finish(frames, info: info, initialBox: initialBox, followNext: followNextClimber, cancelled: cancelled, progress: progress)
     }
 
@@ -89,28 +92,10 @@ public enum ClimberTracker {
         let reader = try await KeyframeReader(asset: asset, start: start, end: end ?? info.duration, spacing: spacing,
                                               outputSize: decodeSize(info))
         let keys = reader.keyframes
-        let box = ResultBox(count: keys.count)
-
-        try await withTaskCancellationHandler {
-            try await Task.detached(priority: .userInitiated) {
-                DispatchQueue.concurrentPerform(iterations: detectors.count) { w in
-                    guard let decoder = try? reader.makeDecoder() else { return }
-                    while let i = box.next() {
-                        autoreleasepool {
-                            do {
-                                let pixels = try decoder.decode(keys[i])
-                                let people = try detectors[w].detect(pixelBuffer: pixels, orientation: info.orientation)
-                                if let done = box.store(i, people), done % 5 == 0 { progress(min(0.99, Double(done) / Double(keys.count))) }
-                            } catch {
-                                box.fail(error)
-                            }
-                        }
-                    }
-                }
-                if let error = box.error { throw error }
-            }.value
-        } onCancel: {
-            box.cancel()
+        guard !keys.isEmpty else { throw CoreError.readerFailed("there are no frames to analyse in this part") }
+        let box = try await inParallel(keys.count, workers: detectors.count, progress: progress) { w in
+            let decoder = try reader.makeDecoder()
+            return { i in try detectors[w].detect(pixelBuffer: try decoder.decode(keys[i]), orientation: info.orientation) }
         }
 
         var frames: [IdentityTracker.Frame] = []
@@ -134,21 +119,26 @@ public enum ClimberTracker {
         var settings = IdentityTracker.Settings()
         settings.followNextClimber = followNextClimber
         let aspect = info.displaySize.width / info.displaySize.height
-        var frames = input, recovered = 0
+        var frames = input, recovered = 0, problem: String?
         if let first = frames.first, let last = frames.last, ProcessInfo.processInfo.environment["CT_NOZOOM"] == nil,
            let reader = try? await KeyframeReader(asset: asset, start: first.time, end: last.time, spacing: 0, outputSize: decodeSize(info)) {
             // Each round shortens the gaps, which makes the next round's guess of where to look better.
             for _ in 0..<3 {
                 let samples = IdentityTracker.solve(frames: frames, pins: pins, aspect: aspect, settings: settings).samples
-                let gained = try await redetect(&frames, samples: samples, reader: reader, info: info, detectors: detectors)
-                recovered += gained
-                if gained == 0 || Task.isCancelled { break }
+                do {
+                    let gained = try await redetect(&frames, samples: samples, reader: reader, info: info, detectors: detectors)
+                    recovered += gained
+                    if gained == 0 || Task.isCancelled { break }
+                } catch {
+                    problem = error.localizedDescription
+                    break
+                }
             }
         }
         dump(frames)
         let (samples, diag) = IdentityTracker.solve(frames: frames, pins: pins, aspect: aspect, settings: settings)
         return Result(samples: samples, lostFrames: samples.filter { $0.box == nil }.count, cancelled: Task.isCancelled,
-                      diagnostics: diag, recovered: recovered, frames: frames)
+                      diagnostics: diag, recovered: recovered, secondLookProblem: problem, frames: frames)
     }
 
     // MARK: - Second look at the frames where the followed person was missed
@@ -244,49 +234,35 @@ public enum ClimberTracker {
 
         let full = info.naturalSize
         let existing = frames
-        let out = ResultBox(count: jobs.count)
-        try await withTaskCancellationHandler {
-            try await Task.detached(priority: .userInitiated) {
-                DispatchQueue.concurrentPerform(iterations: min(detectors.count, jobs.count)) { w in
-                    guard let decoder = try? reader.makeDecoder(outputSize: full) else { return }
-                    while let j = out.next() {
-                        autoreleasepool {
-                            let job = jobs[j]
-                            do {
-                                let pixels = try decoder.decode(job.key)
-                                let image = CIImage(cvPixelBuffer: pixels).oriented(info.orientation)
-                                let upright = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
-                                var found: [PersonDetection] = []
-                                // People who lean far into an overhang are often not recognised upright but clearly
-                                // seen when the picture is tilted, so the looks differ in zoom, tilt and mirroring.
-                                // They stop as soon as somebody is found where the climber should be.
-                                let wide = 3.5 + 0.02 * min(job.gap, 10) / Double(max(job.expected.height, 0.01))
-                                for look in [Look(zoom: wide), Look(zoom: 3.5, tilt: -30), Look(zoom: 3.5, tilt: 30), Look(zoom: 2.2),
-                                             Look(zoom: 2.0, tilt: -30), Look(zoom: 2.6, tilt: -60), Look(zoom: 2.0, tilt: 30),
-                                             Look(zoom: 2.6, tilt: 60), Look(zoom: 2.6, mirrored: true)] {
-                                    let people = try look.people(in: upright, around: job.expected, detector: detectors[w])
-                                        // Leave out who is already known from the first pass or an earlier look. A faint
-                                        // first-pass box does not count: the tracker ignores those.
-                                        .filter { q in q.score >= 0.3 && !(existing[job.index].people + found).contains { $0.score >= 0.3 && iou($0.box, q.box) > 0.45 } }
-                                    found += people
-                                    let near = people.contains { q in
-                                        let d = hypot((q.box.midX - job.expected.midX) * aspect, q.box.midY - job.expected.midY) / job.expected.height
-                                        let r = max(q.box.height, q.box.width * aspect) / max(job.expected.height, job.expected.width * aspect)
-                                        return d < 0.6 && r > 0.55 && r < 1.7
-                                    }
-                                    if near { break }
-                                }
-                                _ = out.store(j, found)
-                            } catch {
-                                out.fail(error)
-                            }
-                        }
+        let out = try await inParallel(jobs.count, workers: min(detectors.count, jobs.count)) { [jobs] w in
+            let decoder = try reader.makeDecoder(outputSize: full)
+            return { j in
+                let job = jobs[j]
+                let pixels = try decoder.decode(job.key)
+                let image = CIImage(cvPixelBuffer: pixels).oriented(info.orientation)
+                let upright = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
+                var found: [PersonDetection] = []
+                // People who lean far into an overhang are often not recognised upright but clearly
+                // seen when the picture is tilted, so the looks differ in zoom, tilt and mirroring.
+                // They stop as soon as somebody is found where the climber should be.
+                let wide = 3.5 + 0.02 * min(job.gap, 10) / Double(max(job.expected.height, 0.01))
+                for look in [Look(zoom: wide), Look(zoom: 3.5, tilt: -30), Look(zoom: 3.5, tilt: 30), Look(zoom: 2.2),
+                             Look(zoom: 2.0, tilt: -30), Look(zoom: 2.6, tilt: -60), Look(zoom: 2.0, tilt: 30),
+                             Look(zoom: 2.6, tilt: 60), Look(zoom: 2.6, mirrored: true)] {
+                    let people = try look.people(in: upright, around: job.expected, detector: detectors[w])
+                        // Leave out who is already known from the first pass or an earlier look. A faint
+                        // first-pass box does not count: the tracker ignores those.
+                        .filter { q in q.score >= 0.3 && !(existing[job.index].people + found).contains { $0.score >= 0.3 && iou($0.box, q.box) > 0.45 } }
+                    found += people
+                    let near = people.contains { q in
+                        let d = hypot((q.box.midX - job.expected.midX) * aspect, q.box.midY - job.expected.midY) / job.expected.height
+                        let r = max(q.box.height, q.box.width * aspect) / max(job.expected.height, job.expected.width * aspect)
+                        return d < 0.6 && r > 0.55 && r < 1.7
                     }
+                    if near { break }
                 }
-                if let error = out.error { throw error }
-            }.value
-        } onCancel: {
-            out.cancel()
+                return found
+            }
         }
 
         var gained = 0
@@ -345,13 +321,44 @@ public enum ClimberTracker {
         ]
     }
 
+    /// Runs `count` jobs on several threads. `makeWorker` is called once per thread, for what cannot be shared
+    /// (such as a decoder), and returns the function that does one job.
+    ///
+    /// A thread whose worker cannot be made leaves its jobs to the others. If that leaves jobs undone, the error is
+    /// thrown: missing results always mean that the work was cancelled, never that it failed unnoticed.
+    static func inParallel(_ count: Int, workers: Int, progress: @escaping @Sendable (Double) -> Void = { _ in },
+                           makeWorker: @escaping @Sendable (Int) throws -> (Int) throws -> [PersonDetection]) async throws -> ResultBox {
+        let box = ResultBox(count: count)
+        try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                DispatchQueue.concurrentPerform(iterations: workers) { w in
+                    let work: (Int) throws -> [PersonDetection]
+                    do { work = try makeWorker(w) } catch { box.workerFailed(error); return }
+                    while let i = box.next() {
+                        autoreleasepool {
+                            do {
+                                let done = box.store(i, try work(i))
+                                if done % 5 == 0 { progress(min(0.99, Double(done) / Double(count))) }
+                            } catch { box.fail(error) }
+                        }
+                    }
+                }
+                try box.check()
+            }.value
+        } onCancel: {
+            box.cancel()
+        }
+        return box
+    }
+
     /// Shared work queue and results for the parallel workers.
     final class ResultBox: @unchecked Sendable {
         private let lock = NSLock()
         private var nextIndex = 0
         private var done = 0
         private(set) var results: [[PersonDetection]?]
-        private(set) var error: Error?
+        private var error: Error?
+        private var workerError: Error?
         private(set) var isCancelled = false
 
         init(count: Int) { results = Array(repeating: nil, count: count) }
@@ -363,10 +370,18 @@ public enum ClimberTracker {
                 return nextIndex
             }
         }
-        func store(_ i: Int, _ people: [PersonDetection]) -> Int? {
+        func store(_ i: Int, _ people: [PersonDetection]) -> Int {
             lock.withLock { results[i] = people; done += 1; return done }
         }
         func fail(_ e: Error) { lock.withLock { if error == nil { error = e } } }
+        func workerFailed(_ e: Error) { lock.withLock { if workerError == nil { workerError = e } } }
+        /// Call when all workers have stopped.
+        func check() throws {
+            try lock.withLock {
+                if let error { throw error }
+                if !isCancelled, done < results.count { throw workerError ?? CoreError.readerFailed("some frames were not analysed") }
+            }
+        }
         func cancel() { lock.withLock { isCancelled = true } }
     }
 

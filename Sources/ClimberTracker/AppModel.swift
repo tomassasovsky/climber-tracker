@@ -107,7 +107,8 @@ final class AppModel: ObservableObject {
     var isBusy: Bool { trackingProgress != nil || working }
     var duration: Double { info?.duration ?? 0 }
 
-    init() {
+    init(projectFolder: URL = Project.folder) {
+        self.projectFolder = projectFolder
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] t in
             MainActor.assumeIsolated {
                 guard let self, !self.isScrubbing else { return }
@@ -142,12 +143,22 @@ final class AppModel: ObservableObject {
         let asset = AVURLAsset(url: url)
         do {
             let info = try await VideoInfo.load(asset)
+            var saved: Project?, problem: String?, mayReplace = true
+            do { saved = try Project.load(for: url, in: projectFolder) } catch let e as Project.Unreadable {
+                mayReplace = e.keptAs != nil
+                problem = "Your earlier work on this clip could not be read. " + (e.keptAs.map { "It was kept as \($0.lastPathComponent)." }
+                    ?? "It was left as it is, so new work on this clip will not be saved.")
+            }
+            mayReplaceSavedWork = mayReplace
             self.asset = asset
             self.info = info
             self.url = url
             restoring = true
-            let saved = Project.load(for: url)
-            let project = saved ?? Project(framing: framing, quality: quality, codec: codec, lutPath: lutURL?.path, lutIntensity: lutIntensity)
+            var project = saved ?? Project()
+            if saved == nil { // a new clip starts with the current look
+                project.framing = framing; project.quality = quality; project.codec = codec
+                project.lutPath = lutURL?.path; project.lutIntensity = lutIntensity
+            }
             apply(project)
             selection = nil
             slowStart = nil
@@ -157,7 +168,7 @@ final class AppModel: ObservableObject {
             rebuildPath()
             rebuildComposition()
             restoring = false
-            if saved != nil, !samples.isEmpty { status = "Opened with your earlier work on this clip. Changes are saved as you go." } else { status = String(format: "%.0f×%.0f, %.2f fps, %.1f s. Pause on a frame where the climber is visible, then click them (or drag a box around them).",
+            if let problem { status = problem } else if saved != nil, !samples.isEmpty { status = "Opened with your earlier work on this clip. Changes are saved as you go." } else { status = String(format: "%.0f×%.0f, %.2f fps, %.1f s. Pause on a frame where the climber is visible, then click them (or drag a box around them).",
                             info.displaySize.width, info.displaySize.height, info.fps, info.duration) }
         } catch {
             status = "Could not open \(url.lastPathComponent): \(error.localizedDescription)"
@@ -166,7 +177,10 @@ final class AppModel: ObservableObject {
 
     // MARK: Saved work
 
+    private let projectFolder: URL
     private var restoring = false
+    /// False while this clip has saved work that can be neither read nor put aside.
+    private var mayReplaceSavedWork = true
     private var lutURL: URL?
     private var saveTask: Task<Void, Never>?
 
@@ -195,13 +209,20 @@ final class AppModel: ObservableObject {
     }
 
     func saveNow() {
-        guard let url else { return }
+        guard let url, mayReplaceSavedWork else { return }
         saveTask?.cancel()
         // Nothing done with this clip yet: leave no file behind.
         guard !frames.isEmpty || inPoint != nil || outPoint != nil || !slow.isEmpty else { return }
-        Project(inPoint: inPoint, outPoint: outPoint, frames: frames, pins: pins, samples: samples, attempts: attempts,
-                followNextClimber: followNextClimber, framing: framing, quality: quality, codec: codec, rate: rate, slow: slow,
-                slowdown: slowdown, skeleton: skeleton, lutPath: lutURL?.path, lutIntensity: lutIntensity).save(for: url)
+        var p = Project()
+        p.inPoint = inPoint; p.outPoint = outPoint
+        p.frames = frames; p.pins = pins; p.samples = samples; p.attempts = attempts
+        p.followNextClimber = followNextClimber
+        p.framing = framing; p.quality = quality; p.codec = codec; p.rate = rate
+        p.slow = slow; p.slowdown = slowdown; p.skeleton = skeleton
+        p.lutPath = lutURL?.path; p.lutIntensity = lutIntensity
+        p.save(for: url, in: projectFolder) { [weak self] error in
+            Task { @MainActor in self?.status = "Could not save your work: \(error.localizedDescription)" }
+        }
     }
 
     // MARK: Transport
@@ -347,6 +368,7 @@ final class AppModel: ObservableObject {
             defer { trackingProgress = nil }
             do {
                 let result = try await work.value
+                guard !result.frames.isEmpty else { status = "Stopped before anything was tracked."; return }
                 // Keep what was analysed outside the span just tracked; replace what is inside it.
                 let half = 0.5 / info.fps
                 let spanEnd = result.frames.last?.time ?? start
@@ -358,7 +380,7 @@ final class AppModel: ObservableObject {
                 samples = kept.isEmpty ? result.samples : follow(pins).samples
                 selection = nil
                 rebuildPath()
-                status = (result.cancelled ? "Stopped. Kept \(result.samples.count) tracked frames. " : "") + trackSummary
+                status = (result.cancelled ? "Stopped. Kept \(result.samples.count) tracked frames. " : "") + trackSummary + Self.note(on: result)
                 if !result.cancelled { viewMode = .output }
             } catch {
                 status = "Tracking failed: \(error.localizedDescription)"
@@ -375,10 +397,20 @@ final class AppModel: ObservableObject {
         return IdentityTracker.solve(frames: frames, pins: pins, aspect: d.width / d.height, settings: settings)
     }
 
-    private var trackSummary: String {
+    private var trackSummary: String { Self.summary(of: coverage) }
+
+    static func summary(of coverage: [Coverage]) -> String {
+        guard coverage.contains(where: { $0.kind != .absent }) else {
+            return "The climber was not found. Go to a frame where they are clearly visible, select them and track again."
+        }
         let lost = coverage.filter { $0.kind == .lost }.count
         return "Followed the climber" + (lost == 0 ? " without losing them." : "; lost them in \(lost) place\(lost == 1 ? "" : "s"), shown in red under the video.")
             + " If it follows the wrong person somewhere, go there in Source view, click the right one and correct it."
+    }
+
+    /// The closer second look only fills gaps, so the track is kept when it fails, but the user should know.
+    private static func note(on result: ClimberTracker.Result) -> String {
+        result.secondLookProblem.map { " The closer look at missed places failed, so there may be more gaps than usual: \($0)" } ?? ""
     }
 
     // MARK: Corrections
@@ -423,6 +455,7 @@ final class AppModel: ObservableObject {
                 samples = result.samples
                 rebuildPath()
                 done()
+                status += Self.note(on: result)
             } catch { status = "Could not correct the track: \(error.localizedDescription)" }
         }
     }
@@ -503,16 +536,18 @@ final class AppModel: ObservableObject {
             defer { working = false }
             do {
                 let detectors = try await loadDetectors()
+                var note = ""
                 for (i, a) in list.enumerated() {
                     guard let pin = pin(for: a) else { continue }
                     let result = try await Task.detached(priority: .userInitiated) {
                         try await ClimberTracker.resolve(asset: asset, info: info, frames: frames, pins: [pin], detectors: detectors)
                     }.value
+                    if note.isEmpty { note = Self.note(on: result) }
                     let s = span(of: a)
                     let out = queue.freeURL(folder.appendingPathComponent("\(name)-climb\(i + 1).\(codec.fileExtension)"))
                     if let r = request(to: out, start: s.start, end: s.end, samples: result.samples) { queue.add(r) }
                 }
-                status = "Queued \(list.count) climbs."
+                status = "Queued \(list.count) climbs." + note
                 queue.start()
             } catch { status = "Could not prepare the climbs: \(error.localizedDescription)" }
         }

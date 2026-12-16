@@ -64,6 +64,9 @@ Measured on an M4 Pro with a 2880×3840, 59.94 fps HEVC clip:
 - `Sources/ClimberCore`: detection, tracking, framing and rendering
 - `Sources/ClimberTracker`: the SwiftUI app
 - `Sources/climbertrack-cli`: command-line tools for testing and timing
+- `Tests`: automated tests. They use made-up people and small generated videos, so they need neither the model nor any footage
+
+Run the tests with `swift test`.
 
 ## Licence
 

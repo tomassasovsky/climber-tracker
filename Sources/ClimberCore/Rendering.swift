@@ -284,14 +284,29 @@ public enum Renderer {
         session.videoComposition = composition
         session.timeRange = timeRange
         session.audioTimePitchAlgorithm = .spectral
-        try? FileManager.default.removeItem(at: url)
         let watcher = Task {
             for await state in session.states(updateInterval: 0.25) {
                 if case .exporting(let p) = state { progress(p.fractionCompleted) }
             }
         }
         defer { watcher.cancel() }
-        try await session.export(to: url, as: codec.fileType)
+        try await replacing(url) { try await session.export(to: $0, as: codec.fileType) }
         progress(1)
+    }
+
+    /// Lets `write` make the file in a temporary place on the same disk and moves it to `url` once it is complete,
+    /// so a file that is already there survives a failed or cancelled export.
+    static func replacing(_ url: URL, write: (URL) async throws -> Void) async throws {
+        let files = FileManager.default
+        let folder = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: url, create: true)
+        defer { try? files.removeItem(at: folder) }
+        let new = folder.appendingPathComponent(url.lastPathComponent)
+        try await write(new)
+        try Task.checkCancellation()
+        if files.fileExists(atPath: url.path) {
+            _ = try files.replaceItemAt(url, withItemAt: new, options: .usingNewMetadataOnly)
+        } else {
+            try files.moveItem(at: new, to: url)
+        }
     }
 }

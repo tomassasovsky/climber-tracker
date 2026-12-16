@@ -69,7 +69,6 @@ final class ExportQueue: ObservableObject {
                     set(id, .done)
                     last = request.output
                 case .failure(let error):
-                    try? FileManager.default.removeItem(at: request.output)
                     if cancelled { items.removeAll { $0.id == id } } else { set(id, .failed(error.localizedDescription)) }
                 }
             }

@@ -21,32 +21,77 @@ struct Project: Codable {
     var lutPath: String?
     var lutIntensity = 1.0
 
-    private static let writer = DispatchQueue(label: "climbertracker.projects")
+    init() {}
 
-    private static func file(for video: URL) -> URL? {
-        guard let size = try? FileManager.default.attributesOfItem(atPath: video.path)[.size] as? Int,
-              let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
-        var dir = support.appendingPathComponent("ClimberTracker/Projects", isDirectory: true)
-        #if DEBUG
-        if let test = ProcessInfo.processInfo.environment["CT_SELFTEST"] { dir = URL(fileURLWithPath: test).appendingPathComponent("Projects") }
-        #endif
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("\(video.lastPathComponent)-\(size).plist")
+    /// Work saved by an older version lacks the newer settings; those keep their defaults.
+    /// A new property needs a line here, or it is not restored.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func read<T: Decodable>(_ key: CodingKeys, _ fallback: T) throws -> T { try c.decodeIfPresent(T.self, forKey: key) ?? fallback }
+        inPoint = try c.decodeIfPresent(Double.self, forKey: .inPoint)
+        outPoint = try c.decodeIfPresent(Double.self, forKey: .outPoint)
+        frames = try read(.frames, frames)
+        pins = try read(.pins, pins)
+        samples = try read(.samples, samples)
+        attempts = try read(.attempts, attempts)
+        followNextClimber = try read(.followNextClimber, followNextClimber)
+        framing = try read(.framing, framing)
+        quality = try read(.quality, quality)
+        codec = try read(.codec, codec)
+        rate = try read(.rate, rate)
+        slow = try read(.slow, slow)
+        slowdown = try read(.slowdown, slowdown)
+        skeleton = try read(.skeleton, skeleton)
+        lutPath = try c.decodeIfPresent(String.self, forKey: .lutPath)
+        lutIntensity = try read(.lutIntensity, lutIntensity)
     }
 
-    static func load(for video: URL) -> Project? {
-        writer.sync {
-            guard let f = file(for: video), let data = try? Data(contentsOf: f) else { return nil }
-            return try? PropertyListDecoder().decode(Project.self, from: data)
+    /// Saved work exists but cannot be read. `keptAs` is where it was put aside, so that new work does not
+    /// replace it; nil means it could not be moved.
+    struct Unreadable: Error {
+        let keptAs: URL?
+        let reason: Error
+    }
+
+    private static let writer = DispatchQueue(label: "climbertracker.projects")
+
+    /// Where the saved work of all clips is kept.
+    static var folder: URL {
+        #if DEBUG
+        if let test = ProcessInfo.processInfo.environment["CT_SELFTEST"] { return URL(fileURLWithPath: test).appendingPathComponent("Projects") }
+        #endif
+        return URL.applicationSupportDirectory.appendingPathComponent("ClimberTracker/Projects", isDirectory: true)
+    }
+
+    static func file(for video: URL, in folder: URL) throws -> URL {
+        let size = try FileManager.default.attributesOfItem(atPath: video.path)[.size] as? Int ?? 0
+        return folder.appendingPathComponent("\(video.lastPathComponent)-\(size).plist")
+    }
+
+    /// The saved work for a clip, or nil if there is none. Throws `Unreadable` if there is some but it cannot be read.
+    static func load(for video: URL, in folder: URL = folder) throws -> Project? {
+        try writer.sync {
+            let file = try file(for: video, in: folder)
+            guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+            do {
+                return try PropertyListDecoder().decode(Project.self, from: Data(contentsOf: file))
+            } catch {
+                let aside = file.deletingPathExtension().appendingPathExtension("unreadable-\(UUID().uuidString.prefix(8)).plist")
+                let moved = (try? FileManager.default.moveItem(at: file, to: aside)) != nil
+                throw Unreadable(keptAs: moved ? aside : nil, reason: error)
+            }
         }
     }
 
-    func save(for video: URL) {
+    /// Saves in the background. `failed` is called, on that background queue, if the file cannot be written.
+    func save(for video: URL, in folder: URL = folder, failed: @escaping @Sendable (Error) -> Void) {
         Self.writer.async {
-            let encoder = PropertyListEncoder()
-            encoder.outputFormat = .binary
-            guard let f = Self.file(for: video), let data = try? encoder.encode(self) else { return }
-            try? data.write(to: f, options: .atomic)
+            do {
+                let encoder = PropertyListEncoder()
+                encoder.outputFormat = .binary
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try encoder.encode(self).write(to: Self.file(for: video, in: folder), options: .atomic)
+            } catch { failed(error) }
         }
     }
 

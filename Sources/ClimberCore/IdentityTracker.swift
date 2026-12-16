@@ -213,8 +213,10 @@ public enum IdentityTracker {
 
     /// The moment to change from one identity to another between two pins.
     static func handover(_ s: Solution, from a: Int, to b: Int, after t0: Double, before t1: Double, aspect: Double) -> Double {
-        let da = s.detections(a).filter { s.time($0) >= t0 && s.time($0) <= t1 }
-        let db = s.detections(b).filter { s.time($0) > t0 && s.time($0) <= t1 + pinReach }
+        // The corrected frame itself already belongs to the second person.
+        let corrected = s.detections(b).map { s.time($0) }.min { abs($0 - t1) < abs($1 - t1) } ?? t1
+        let da = s.detections(a).filter { s.time($0) >= t0 && s.time($0) < corrected }
+        let db = s.detections(b).filter { s.time($0) > t0 && s.time($0) <= corrected }
         var best: (cost: Double, cut: Double)?
         var j = 0
         for x in da {
